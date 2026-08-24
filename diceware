@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+#
+# diceware — generate a Diceware passphrase with provable entropy.
+#
+# Copyright (c) 2026 Josh Frye. MIT License.
+#
+# Words come from the EFF long wordlist (7776 words = 12.925 bits/word).
+# Indices are drawn from /dev/urandom with rejection sampling, so the
+# distribution is uniform — no modulo bias, no shell $RANDOM (which is a
+# 15-bit non-cryptographic LCG and must never be used for secrets).
+#
+# The passphrase is written to stdout (or the clipboard with -c) and is
+# never persisted to disk or shell history by this script. Your terminal's
+# scrollback (and session logging) is outside its control — clear it for
+# cold-storage keys.
+
+set -euo pipefail
+
+WORDLIST_URL="https://www.eff.org/files/2016/07/18/eff_large_wordlist.txt"
+# The list has been static since 2016; pin it. This turns validation into an
+# authenticity check — it also implies exactly 7776 unique, tab-separated words.
+#
+# Pin corroborated 2026-08-23 against sources independent of today's eff.org:
+#   - archive.org capture 20160720194002 (4 days after publication) hashes to
+#     this exact value; the CDX content digest is unchanged across every 200
+#     capture from 2016 through 2026-03
+#   - published in an unrelated 2017 write-up (words.str4d.xyz, Powers of Tau)
+#   - ~10 GitHub projects independently pin the same value; two full mirrors
+#     reproduce the code->word mapping exactly
+WORDLIST_SHA256="addd35536511597a02fa0a9ff1e5284677b8883b83e986e43f15a3db996b903e"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/diceware"
+WORDLIST="$CACHE_DIR/eff_large_wordlist.txt"
+LIST_SIZE=7776
+CLIP_CLEAR_SECS=45
+
+count=7
+sep="-"
+copy=0
+manual=0
+
+usage() {
+  cat <<'EOF'
+Usage: diceware [-n COUNT] [-s SEP] [-c] [-d]
+
+  -n COUNT   number of words (default 7, max 24)
+  -s SEP     separator between words (default "-")
+  -c         copy to clipboard instead of printing; auto-clears after 45s.
+             Note: macOS Universal Clipboard may sync it to paired devices.
+  -d         manual mode: enter physical dice rolls yourself
+  -h         this help
+
+Entropy: 6 words = 77 bits, 7 = 90 bits, 8 = 103 bits.
+
+Examples:
+  diceware                 # 7 words, hyphen-separated
+  diceware -n 8 -s ' ' -c  # 8 words, space-separated, to clipboard
+  diceware -d -n 6         # roll real dice for a cold-storage key
+EOF
+}
+
+die() {
+  printf 'diceware: %s\n' "$1" >&2
+  exit 1
+}
+
+sha256_of() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{ print $1 }'
+  else
+    sha256sum "$1" | awk '{ print $1 }'
+  fi
+}
+
+validate_wordlist() {
+  local file=$1
+  [[ -s $file ]] || return 1
+  [[ $(sha256_of "$file") == "$WORDLIST_SHA256" ]]
+}
+
+fetch_wordlist() {
+  local tmp
+  mkdir -p "$CACHE_DIR"
+  tmp=$(mktemp "$CACHE_DIR/.wordlist.XXXXXX")
+  # EXIT too: die() exits, and a RETURN trap does not fire on exit.
+  # shellcheck disable=SC2064
+  trap "rm -f '$tmp'" RETURN EXIT
+
+  printf 'Fetching EFF long wordlist (one time)...\n' >&2
+  curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp" "$WORDLIST_URL" ||
+    die "download failed; fetch $WORDLIST_URL manually to $WORDLIST"
+
+  validate_wordlist "$tmp" ||
+    die "downloaded wordlist does not match pinned SHA-256 $WORDLIST_SHA256"
+
+  mv "$tmp" "$WORDLIST"
+  chmod 0444 "$WORDLIST"
+}
+
+ensure_wordlist() {
+  if [[ -f $WORDLIST ]]; then
+    validate_wordlist "$WORDLIST" && return 0
+    printf 'Cached wordlist is corrupt; refetching.\n' >&2
+    rm -f "$WORDLIST"
+  fi
+  fetch_wordlist
+}
+
+# Uniform random integer in [0, n) via rejection sampling on 2 raw bytes.
+# 65536 is not a multiple of 7776, so values in the short tail are discarded
+# rather than folded back in — that fold is exactly where modulo bias lives.
+rand_below() {
+  local n=$1 limit r
+  limit=$((65536 - (65536 % n)))
+  while :; do
+    r=$(od -An -N2 -tu2 </dev/urandom | tr -d '[:space:]')
+    if [[ -n $r && $r -lt $limit ]]; then
+      printf '%d' "$((r % n))"
+      return
+    fi
+  done
+}
+
+read_rolls() {
+  local i=$1 rolls
+  while :; do
+    read -r -p "Roll $i — enter 5 dice (e.g. 31465): " rolls || die "aborted"
+    rolls=${rolls//[[:space:]]/}
+    [[ $rolls =~ ^[1-6]{5}$ ]] && break
+    printf '  need exactly 5 digits, each 1-6\n' >&2
+  done
+  printf '%s' "$rolls"
+}
+
+while getopts ':n:s:cdh' opt; do
+  case $opt in
+    n) count=$OPTARG ;;
+    s) sep=$OPTARG ;;
+    c) copy=1 ;;
+    d) manual=1 ;;
+    h)
+      usage
+      exit 0
+      ;;
+    :) die "-$OPTARG requires an argument" ;;
+    *) die "unknown option -$OPTARG (try -h)" ;;
+  esac
+done
+shift $((OPTIND - 1))
+[[ $# -eq 0 ]] || die "unexpected argument: $1"
+
+[[ $count =~ ^[0-9]+$ ]] || die "-n must be a positive integer"
+[[ $count -ge 1 && $count -le 24 ]] || die "-n must be between 1 and 24"
+
+command -v od >/dev/null || die "od not found"
+command -v shasum >/dev/null 2>&1 || command -v sha256sum >/dev/null 2>&1 ||
+  die "need shasum or sha256sum to verify the wordlist"
+ensure_wordlist
+
+words=()
+codes=()
+while IFS=$'\t' read -r code word; do
+  codes+=("$code")
+  words+=("$word")
+done <"$WORDLIST"
+
+[[ ${#words[@]} -eq $LIST_SIZE ]] || die "parsed ${#words[@]} words, expected $LIST_SIZE"
+
+picked=()
+if [[ $manual -eq 1 ]]; then
+  printf 'Rolling %d words by hand. Ctrl-C to abort.\n\n' "$count" >&2
+  for ((i = 1; i <= count; i++)); do
+    roll=$(read_rolls "$i")
+    found=""
+    for ((j = 0; j < LIST_SIZE; j++)); do
+      if [[ ${codes[j]} == "$roll" ]]; then
+        found=${words[j]}
+        break
+      fi
+    done
+    [[ -n $found ]] || die "roll $roll not in wordlist"
+    picked+=("$found")
+  done
+  printf '\n' >&2
+else
+  for ((i = 0; i < count; i++)); do
+    picked+=("${words[$(rand_below "$LIST_SIZE")]}")
+  done
+fi
+
+# Join manually: "${picked[*]}" with IFS=$sep would use only the first
+# character of a multi-character separator.
+phrase=${picked[0]}
+for ((i = 1; i < count; i++)); do
+  phrase+="$sep${picked[i]}"
+done
+
+bits=$(awk -v n="$count" 'BEGIN { printf "%.1f", n * log(7776) / log(2) }')
+[[ $count -lt 5 ]] &&
+  printf 'warning: %d words is only %s bits — too weak for anything that matters\n' \
+    "$count" "$bits" >&2
+
+if [[ $copy -eq 1 ]]; then
+  command -v pbcopy >/dev/null || die "pbcopy not found (macOS only)"
+  printf '%s' "$phrase" | pbcopy
+  # Clear later, but only if the clipboard still holds this phrase.
+  (
+    sleep "$CLIP_CLEAR_SECS"
+    [[ $(pbpaste) == "$phrase" ]] && printf '' | pbcopy
+  ) >/dev/null 2>&1 &
+  disown
+  printf '%d words, %s bits of entropy — copied to clipboard, clears in %ds.\n' \
+    "$count" "$bits" "$CLIP_CLEAR_SECS" >&2
+else
+  printf '%s\n' "$phrase"
+  printf '%d words, %s bits of entropy.\n' "$count" "$bits" >&2
+fi
